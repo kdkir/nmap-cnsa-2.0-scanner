@@ -21,8 +21,6 @@ advisory *Immediate Actions to Push Toward Post-Quantum* (PP-26-4956, December 2
 # Ports: direct TLS, STARTTLS, SSH
 PORTS=443,8443,9443,4443,10443,6443,2376,465,636,853,989,990,992,993,994,995,3269,5061,5986,8883,9093,5671,21,25,110,143,389,587,5432,22,2222
 
-```powershell
-$PORTS = "443,8443,9443,4443,10443,6443,2376,465,636,853,989,990,992,993,994,995,3269,5061,5986,8883,9093,5671,21,25,110,143,389,587,5432,22,2222"
 nmap -sV -p $PORTS --script ./nse/cnsa-tls.nse,./nse/cnsa-ssh.nse -oA cnsa 10.0.0.0/24
 
 # TLS + SSH: discovery, service detection, grading
@@ -36,12 +34,6 @@ nmap -sn --script ./nse/cnsa-ike.nse --script-args cnsa-ike.ports=500,4500 10.0.
 
 # Hostnames are sent as SNI
 nmap -sV -p 443 --script ./nse/cnsa-tls.nse www.example.com
-```
-
-PowerShell: quote the port list. Unquoted, `443,8443,...` becomes an array. Each element is then
-passed as a separate argument, so nmap scans only port 443 and tries to resolve the other numbers
-as hostnames (`Failed to resolve "8443"`).
-
 ```
 
 Notes:
