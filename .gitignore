@@ -1,0 +1,28 @@
+# --- Scan output: contains internal addresses, hostnames and weaknesses. Never commit. ---
+results/
+report/
+reports/
+*.nmap
+*.gnmap
+*.xml
+findings.csv
+inventory.csv
+report.html
+summary.md
+nmap-console.txt
+
+# Third-party documents (link to them instead)
+*.pdf
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / tool local settings
+.vscode/
+.idea/
+.claude/
+*.local.json
+.env
+.DS_Store
+Thumbs.db
