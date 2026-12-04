@@ -84,8 +84,13 @@ python cnsa_report.py cnsa.xml rescan.xml -o report/   # later files override ea
 This writes three files:
 
 - `report.html`: summary tiles, a count of service endpoints by severity (High / Medium / Low /
-  CNSA 2.0-compliant, broken down by protocol), the endpoint inventory, and a filterable list of
-  findings.
+  CNSA 2.0-compliant, broken down by protocol), the endpoint inventory, and the findings list. Both
+  tables can be sorted by clicking a column header (click again to reverse). IP addresses sort
+  numerically; status and severity sort worst-first. A filter row under the headers has dropdowns
+  for Protocol, Service, Category, Status, Severity and Overall, and text boxes for the other
+  columns. The findings table also has a search box across all columns, and both tables have a
+  Clear filters button and a "Showing N of M" count. The file is self-contained, with no external
+  scripts, so it works offline.
 - `findings.csv`: one row per algorithm or setting, sorted worst-first.
 - `inventory.csv`: one row per endpoint with product, version and severity rating. It also has
   empty `owner`, `mission_critical`, `long_term_data`, `internet_facing` and `mitigation_plan`

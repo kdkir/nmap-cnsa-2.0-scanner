@@ -13,6 +13,7 @@ scripts; this only reformats their structured XML output.
 import argparse
 import csv
 import html
+import ipaddress
 import os
 import sys
 import xml.etree.ElementTree as ET
@@ -136,22 +137,90 @@ h2{font-size:16px;margin:28px 0 10px}
 .tile .v{font-size:26px;font-weight:600}.tile .l{font-size:12px;color:#5b6475}
 table{border-collapse:collapse;width:100%;background:#fff;border:1px solid #e2e5ea;font-size:13px}
 th,td{text-align:left;padding:6px 10px;border-bottom:1px solid #eef0f3;vertical-align:top}
-th{background:#f0f2f5;font-weight:600;position:sticky;top:0}
+th{background:#f0f2f5;font-weight:600}
 .b{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600;white-space:nowrap}
 .CNSA2{background:#dff3e4;color:#17602c}.CNSA1{background:#fff1d6;color:#7a4a00}
 .NONCOMPLIANT{background:#fde2e1;color:#9b1c1c}.UNKNOWN{background:#e8e3f8;color:#4b3a8c}
 .INFO{background:#e7edf5;color:#34507a}
 .high{color:#9b1c1c;font-weight:600}.medium{color:#a04d00}.low{color:#5b6475}
-input{padding:6px 10px;border:1px solid #c9ced8;border-radius:6px;width:320px;margin-bottom:8px}
+.toolbar{display:flex;gap:10px;align-items:center;margin-bottom:8px;font-size:13px;color:#5b6475}
+.toolbar input{padding:6px 10px;border:1px solid #c9ced8;border-radius:6px;width:320px}
+.toolbar button{padding:6px 12px;border:1px solid #c9ced8;border-radius:6px;background:#fff;cursor:pointer}
+.toolbar button:hover{background:#f0f2f5}
+table.dt thead{position:sticky;top:0;z-index:2}
+table.dt th.sortable{cursor:pointer;user-select:none;white-space:nowrap}
+table.dt th.sortable:hover{background:#e6e9ee}
+table.dt th.sortable::after{content:" ↕";color:#9aa3b2;font-weight:400}
+table.dt th[aria-sort=ascending]::after{content:" ▲";color:#1d2433}
+table.dt th[aria-sort=descending]::after{content:" ▼";color:#1d2433}
+table.dt th.frow{background:#f7f8fa;padding:4px 6px;font-weight:400}
+table.dt th.frow input,table.dt th.frow select{width:100%;box-sizing:border-box;font-size:12px;padding:3px 6px;
+border:1px solid #c9ced8;border-radius:4px;background:#fff}
 .note{color:#5b6475}
 .sev .tile{border-left:5px solid #c9ced8}.sev .t-high{border-left-color:#9b1c1c}
 .sev .t-medium{border-left-color:#d97706}.sev .t-low{border-left-color:#8a94a6}.sev .t-compliant{border-left-color:#17602c}
 table.sevtab{width:auto;min-width:480px}table.sevtab td.n,table.sevtab th.n{text-align:right}
 table.sevtab tr.total td{font-weight:600;border-top:2px solid #e2e5ea}
 """
-JS = """function filt(){const q=document.getElementById('q').value.toLowerCase();
-for(const r of document.querySelectorAll('#ft tbody tr')){r.style.display=r.textContent.toLowerCase().includes(q)?'':'none'}}"""
+JS = """
+// Sortable + filterable tables. Header attributes: data-filter="select|text|none", data-first="desc".
+// Cells may carry data-sort (sort key; numeric keys sort numerically).
+function cellKey(c){const v=c.dataset.sort!==undefined?c.dataset.sort:c.textContent.trim().toLowerCase();
+  const n=Number(v);return v!==''&&!isNaN(n)?n:v}
+function cmp(a,b){return typeof a==='number'&&typeof b==='number'?a-b:String(a).localeCompare(String(b),undefined,{numeric:true})}
+function initTable(t){
+  const ths=[...t.tHead.rows[0].cells],body=t.tBodies[0],rows=[...body.rows],filters=[];
+  const fr=t.tHead.insertRow(),counter=document.getElementById(t.dataset.counter),
+        search=document.getElementById(t.dataset.search);
+  let col=-1,dir=1;
+  ths.forEach((th,i)=>{
+    const cell=document.createElement('th');cell.className='frow';fr.appendChild(cell);
+    const kind=th.dataset.filter||'text';let el=null;
+    if(kind==='select'){
+      el=document.createElement('select');const vals=new Map();
+      rows.forEach(r=>vals.set(r.cells[i].textContent.trim(),cellKey(r.cells[i])));
+      const desc=th.dataset.first==='desc';
+      el.add(new Option('All',''));
+      [...vals.entries()].sort((a,b)=>desc?cmp(b[1],a[1]):cmp(a[1],b[1])).forEach(([v])=>el.add(new Option(v,v)));
+    }else if(kind==='text'){el=document.createElement('input');el.type='search';el.placeholder='Filter'}
+    if(el){el.dataset.kind=kind;el.setAttribute('aria-label','Filter '+th.textContent);el.addEventListener('input',apply);cell.appendChild(el)}
+    filters.push(el);
+    th.classList.add('sortable');th.tabIndex=0;th.title='Click to sort';
+    const go=()=>{dir=(col===i)?-dir:(th.dataset.first==='desc'?-1:1);col=i;
+      ths.forEach(h=>h.removeAttribute('aria-sort'));th.setAttribute('aria-sort',dir>0?'ascending':'descending');
+      rows.sort((a,b)=>dir*cmp(cellKey(a.cells[i]),cellKey(b.cells[i])));rows.forEach(r=>body.appendChild(r))};
+    th.addEventListener('click',go);
+    th.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}});
+  });
+  function apply(){
+    const q=search?search.value.toLowerCase():'';let shown=0;
+    rows.forEach(r=>{let ok=!q||r.textContent.toLowerCase().includes(q);
+      filters.forEach((f,i)=>{if(!ok||!f||!f.value)return;const v=r.cells[i].textContent.trim();
+        ok=f.dataset.kind==='select'?v===f.value:v.toLowerCase().includes(f.value.toLowerCase())});
+      r.style.display=ok?'':'none';if(ok)shown++});
+    if(counter)counter.textContent='Showing '+shown+' of '+rows.length;
+  }
+  if(search)search.addEventListener('input',apply);
+  t.resetFilters=()=>{filters.forEach(f=>{if(f)f.value=''});if(search)search.value='';apply()};
+  apply();
+}
+document.addEventListener('DOMContentLoaded',()=>document.querySelectorAll('table.dt').forEach(initTable));
+"""
 OVERALL_STATUS = {"CNSA 2.0": "CNSA2", "CNSA 1.0 (interim)": "CNSA1", "NON-COMPLIANT": "NONCOMPLIANT"}
+
+
+STATUS_ORDER = {"INFO": 0, "CNSA2": 1, "CNSA1": 2, "UNKNOWN": 3, "NONCOMPLIANT": 4}
+OVERALL_ORDER = {"CNSA 2.0": 0, "CNSA 1.0 (interim)": 1, "REVIEW": 2, "NON-COMPLIANT": 3}
+
+
+def _host_key(host):
+    """Sort key that orders IP addresses numerically (hostnames sort alphabetically after them)."""
+    try:
+        ip = ipaddress.ip_address(host)
+        # digits only: the browser compares with numeric collation, which mis-orders hex strings
+        return ("0" if ip.version == 4 else "1") + str(int(ip)).zfill(39)
+    except ValueError:
+        return "2" + host.lower()
 
 
 def _badge(status):
@@ -168,16 +237,21 @@ def render_html(endpoints, sources):
     for ep in sorted(endpoints, key=lambda x: (x["summary"].get("overall") != "NON-COMPLIANT", x["host"], x["port"])):
         s = ep["summary"]
         prod = " ".join(p for p in (ep["product"], ep["version"]) if p)
+        sev = s.get("max_severity", "")
         rows_ep.append(
-            f"<tr><td>{e(ep['hostname'] or ep['host'])}</td><td>{ep['port']}/{e(ep['transport'])}</td>"
+            f"<tr><td data-sort='{e(_host_key(ep['host']))}'>{e(ep['hostname'] or ep['host'])}</td>"
+            f"<td data-sort='{ep['port']}'>{ep['port']}/{e(ep['transport'])}</td>"
             f"<td>{e(ep['protocol'])}</td><td>{e(ep['service'])}</td><td>{e(prod)}</td>"
-            f"<td>{_badge(OVERALL_STATUS.get(s.get('overall', ''), 'UNKNOWN'))}</td><td>{e(s.get('pqc_kex', ''))}</td>"
-            f"<td class='{e(s.get('max_severity', ''))}'>{e(s.get('max_severity', ''))}</td>"
+            f"<td data-sort='{OVERALL_ORDER.get(s.get('overall', ''), 2)}'>"
+            f"{_badge(OVERALL_STATUS.get(s.get('overall', ''), 'UNKNOWN'))}</td><td>{e(s.get('pqc_kex', ''))}</td>"
+            f"<td class='{e(sev)}' data-sort='{SEVERITY_RANK.get(sev, 0)}'>{e(sev)}</td>"
             f"<td>{e(str(s.get('noncompliant', '')))}</td></tr>")
     rows_f = [
-        f"<tr><td>{e(f['hostname'] or f['host'])}:{f['port']}</td><td>{e(f['protocol'])}</td>"
-        f"<td>{e(f['category'])}</td><td><code>{e(f['item'])}</code></td><td>{_badge(f['status'])}</td>"
-        f"<td class='{e(f['severity'])}'>{e(f['severity'])}</td><td class='note'>{e(f['note'])}</td></tr>"
+        f"<tr><td data-sort='{e(_host_key(f['host']))}:{int(f['port']):05d}'>{e(f['hostname'] or f['host'])}:{f['port']}</td>"
+        f"<td>{e(f['protocol'])}</td><td>{e(f['category'])}</td><td><code>{e(f['item'])}</code></td>"
+        f"<td data-sort='{STATUS_ORDER.get(f['status'], 3)}'>{_badge(f['status'])}</td>"
+        f"<td class='{e(f['severity'])}' data-sort='{SEVERITY_RANK.get(f['severity'], 0)}'>{e(f['severity'])}</td>"
+        f"<td class='note'>{e(f['note'])}</td></tr>"
         for f in sorted(findings, key=_sort_key)]
     tiles_html = "".join(f'<div class="tile"><div class="v">{v}</div><div class="l">{e(l)}</div></div>'
                          for v, l in tiles)
@@ -210,12 +284,21 @@ policy: CNSS Policy 15 (CNSA 2.0 / 1.0) and NSA CSA PP-26-4956 (Dec 2026)</p></h
 items that are not CNSA 2.0 (CNSA 1.0 interim items count as Low); Compliant means every graded item is CNSA 2.0.</p>
 {sev_table}
 <h2>Endpoint inventory</h2>
-<table><thead><tr><th>Host</th><th>Port</th><th>Protocol</th><th>Service</th><th>Product</th><th>Overall</th>
-<th>PQC KEX</th><th>Max severity</th><th>Non-compliant items</th></tr></thead><tbody>{''.join(rows_ep)}</tbody></table>
+<div class="toolbar"><button onclick="document.getElementById('et').resetFilters()">Clear filters</button>
+<span id="ec"></span><span>&middot; click a column header to sort</span></div>
+<table id="et" class="dt" data-counter="ec"><thead><tr><th>Host</th><th>Port</th>
+<th data-filter="select">Protocol</th><th data-filter="select">Service</th><th>Product</th>
+<th data-filter="select" data-first="desc">Overall</th><th data-filter="select">PQC KEX</th>
+<th data-filter="select" data-first="desc">Max severity</th><th data-first="desc">Non-compliant items</th>
+</tr></thead><tbody>{''.join(rows_ep)}</tbody></table>
 <h2>Findings</h2>
-<input id="q" placeholder="Filter findings (host, algorithm, status...)" oninput="filt()">
-<table id="ft"><thead><tr><th>Endpoint</th><th>Protocol</th><th>Category</th><th>Item</th><th>Status</th>
-<th>Severity</th><th>Note</th></tr></thead><tbody>{''.join(rows_f)}</tbody></table>
+<div class="toolbar"><input id="q" type="search" placeholder="Search all columns (host, algorithm, note...)">
+<button onclick="document.getElementById('ft').resetFilters()">Clear filters</button>
+<span id="fc"></span><span>&middot; click a column header to sort</span></div>
+<table id="ft" class="dt" data-counter="fc" data-search="q"><thead><tr><th>Endpoint</th>
+<th data-filter="select">Protocol</th><th data-filter="select">Category</th><th>Item</th>
+<th data-filter="select" data-first="desc">Status</th><th data-filter="select" data-first="desc">Severity</th>
+<th>Note</th></tr></thead><tbody>{''.join(rows_f)}</tbody></table>
 <h2>Legend</h2>
 <p>{_badge('CNSA2')} approved in CNSA 2.0 &nbsp; {_badge('CNSA1')} CNSA 1.0 only: acceptable as an interim
 measure, still quantum-vulnerable &nbsp; {_badge('NONCOMPLIANT')} approved in neither suite &nbsp;

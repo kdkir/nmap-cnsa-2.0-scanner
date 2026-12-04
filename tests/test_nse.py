@@ -265,6 +265,10 @@ class TestTLS(unittest.TestCase):
             page = f.read()
         self.assertIn("MLKEM1024", page)
         self.assertIn("Service endpoints by severity", page)
+        # sortable/filterable tables: both tables opt in, categorical columns get dropdown filters
+        self.assertEqual(page.count('class="dt"'), 2)
+        self.assertIn('data-filter="select" data-first="desc">Severity', page)
+        self.assertIn("function initTable", page)
         _, counts = cnsa_report.severity_counts(list(self.eps.values()))
         # PQC server: worst open item is medium (AES-128/ChaCha suites); legacy server: high (TLS 1.0/1.1)
         self.assertEqual({r: sum(c.values()) for r, c in counts.items()},
