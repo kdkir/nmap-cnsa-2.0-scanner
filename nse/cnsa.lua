@@ -291,14 +291,87 @@ local function int_bits(d, s, e)
 end
 _M.int_bits = function(str) return int_bits(str, 1, #str) end
 
-local function cn_of(d, s, e)
+local DN_NAMES = {["2.5.4.3"] = "CN", ["2.5.4.10"] = "O", ["2.5.4.11"] = "OU", ["2.5.4.6"] = "C",
+                  ["2.5.4.7"] = "L", ["2.5.4.8"] = "ST", ["2.5.4.5"] = "serialNumber", ["2.5.4.12"] = "title",
+                  ["2.5.4.97"] = "organizationIdentifier", ["1.2.840.113549.1.9.1"] = "emailAddress",
+                  ["0.9.2342.19200300.100.1.25"] = "DC", ["0.9.2342.19200300.100.1.1"] = "UID"}
+
+-- Decode a DirectoryString to printable text (control bytes replaced so output stays valid XML)
+local function dstring(d, tag, s, e)
+  local raw = d:sub(s, e)
+  if tag == 0x1E then -- BMPString (UTF-16BE): keep the BMP's ASCII range, mark the rest
+    local out = {}
+    for i = 1, #raw - 1, 2 do
+      local hi, lo = raw:byte(i, i + 1)
+      out[#out + 1] = (hi == 0 and lo >= 0x20 and lo < 0x7F) and string.char(lo) or "?"
+    end
+    raw = table.concat(out)
+  end
+  return (raw:gsub("[%z\1-\31\127]", "?"))
+end
+
+-- Returns the distinguished name as "C=US, O=Example, CN=host" (encoded order) and its CN
+local function dn_of(d, s, e)
+  local parts, cn = {}, nil
   for _, rdn in ipairs(kids(d, s, e)) do
     for _, atv in ipairs(kids(d, rdn[2], rdn[3])) do
       local kv = kids(d, atv[2], atv[3])
-      if #kv >= 2 and oid(d, kv[1][2], kv[1][3]) == "2.5.4.3" then
-        return d:sub(kv[2][2], kv[2][3])
+      if #kv >= 2 then
+        local o = oid(d, kv[1][2], kv[1][3])
+        local val = dstring(d, kv[2][1], kv[2][2], kv[2][3])
+        parts[#parts + 1] = (DN_NAMES[o] or o) .. "=" .. val:gsub(",", "\\,")
+        if o == "2.5.4.3" then cn = val end
       end
     end
+  end
+  return table.concat(parts, ", "), cn
+end
+
+local function hex(str) return (str:gsub(".", function(ch) return ("%02X"):format(ch:byte()) end)) end
+
+-- X.509 v3 extensions we report: basicConstraints, subjectAltName, subject/authority key identifiers
+local function parse_extensions(d, s, e, c)
+  local _, ss, se = tlv(d, s) -- [3] EXPLICIT -> SEQUENCE OF Extension
+  for _, ext in ipairs(kids(d, ss, se)) do
+    local f = kids(d, ext[2], ext[3])
+    local id = oid(d, f[1][2], f[1][3])
+    local val = f[#f] -- extnValue OCTET STRING (critical flag, if present, sits between)
+    local vs, ve = val[2], val[3]
+    if id == "2.5.29.19" then -- basicConstraints
+      c.is_ca = false
+      local _, bs, be = tlv(d, vs)
+      for _, k in ipairs(kids(d, bs, be)) do
+        if k[1] == 0x01 then c.is_ca = d:byte(k[2]) ~= 0 end
+      end
+    elseif id == "2.5.29.17" then -- subjectAltName
+      local names = {}
+      local _, ns, ne = tlv(d, vs)
+      for _, g in ipairs(kids(d, ns, ne)) do
+        local v = d:sub(g[2], g[3])
+        if g[1] == 0x82 then names[#names + 1] = "DNS:" .. dstring(d, 0x16, g[2], g[3])
+        elseif g[1] == 0x87 and #v == 4 then names[#names + 1] = "IP:" .. table.concat({v:byte(1, 4)}, ".")
+        elseif g[1] == 0x87 then names[#names + 1] = "IP:" .. hex(v)
+        elseif g[1] == 0x81 then names[#names + 1] = "email:" .. dstring(d, 0x16, g[2], g[3])
+        elseif g[1] == 0x86 then names[#names + 1] = "URI:" .. dstring(d, 0x16, g[2], g[3]) end
+      end
+      c.san = table.concat(names, ", ")
+    elseif id == "2.5.29.14" then -- subjectKeyIdentifier
+      local _, ks, ke = tlv(d, vs)
+      c.ski = hex(d:sub(ks, ke))
+    elseif id == "2.5.29.35" then -- authorityKeyIdentifier
+      local _, as, ae = tlv(d, vs)
+      for _, k in ipairs(kids(d, as, ae)) do
+        if k[1] == 0x80 then c.aki = hex(d:sub(k[2], k[3])) end
+      end
+    end
+  end
+end
+
+local function sha256(der)
+  local ok, openssl = pcall(require, "openssl")
+  if ok and openssl and openssl.digest then
+    local dok, digest = pcall(openssl.digest, "sha256", der)
+    if dok and digest then return hex(digest) end
   end
   return nil
 end
@@ -317,6 +390,7 @@ function _M.parse_certificate(der)
   local cert = kids(der, cs, ce)
   local tbs = kids(der, cert[1][2], cert[1][3])
   local i = (tbs[1][1] == 0xA0) and 4 or 3 -- skip version, serial, inner sig alg
+  local serial = tbs[i - 2]
   local issuer, validity, subject, spki = tbs[i], tbs[i + 1], tbs[i + 2], tbs[i + 3]
   local v = kids(der, validity[2], validity[3])
   local spk = kids(der, spki[2], spki[3])
@@ -324,11 +398,20 @@ function _M.parse_certificate(der)
   local key_oid = oid(der, alg[1][2], alg[1][3])
 
   local c = {
-    subject_cn = cn_of(der, subject[2], subject[3]),
-    issuer_cn = cn_of(der, issuer[2], issuer[3]),
     self_issued = der:sub(subject[2], subject[3]) == der:sub(issuer[2], issuer[3]),
+    not_before = time_of(der, v[1]),
     not_after = time_of(der, v[2]),
+    serial = hex((der:sub(serial[2], serial[3]):gsub("^%z+(.)", "%1"))),
+    sha256 = sha256(der),
   }
+  c.subject, c.subject_cn = dn_of(der, subject[2], subject[3])
+  c.issuer, c.issuer_cn = dn_of(der, issuer[2], issuer[3])
+  for j = i + 4, #tbs do
+    if tbs[j][1] == 0xA3 then
+      local ok = pcall(parse_extensions, der, tbs[j][2], tbs[j][3], c)
+      if not ok then c.extensions_error = true end
+    end
+  end
   c.key_alg = KEY_ALGS[key_oid]
   if MLDSA[key_oid] then
     c.key_alg = MLDSA[key_oid]
@@ -570,7 +653,9 @@ end
 local LABEL = {CNSA2 = "CNSA2", CNSA1 = "CNSA1", NONCOMPLIANT = "FAIL", UNKNOWN = "REVIEW", INFO = "INFO"}
 
 --- Build (structured output table, human-readable string) for an NSE action return.
-function Findings:output(extra)
+--- extra: additional keys for the structured output (key order preserved if it is an output_table).
+--- extra_lines: additional human-readable lines appended after the findings.
+function Findings:output(extra, extra_lines)
   local s = self:summary()
   local sorted = self:sorted()
   local out = stdnse.output_table()
@@ -588,6 +673,7 @@ function Findings:output(extra)
       lines[#lines + 1] = line
     end
   end
+  for _, l in ipairs(extra_lines or {}) do lines[#lines + 1] = l end
   return out, "\n  " .. table.concat(lines, "\n  ")
 end
 

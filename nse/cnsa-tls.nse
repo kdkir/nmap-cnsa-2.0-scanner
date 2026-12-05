@@ -317,33 +317,73 @@ end
 ---------------------------------------------------------------------------
 -- Evaluation
 ---------------------------------------------------------------------------
+-- Role of a certificate in the presented chain. The first certificate is the server's own (leaf, or
+-- self-signed leaf if it is self-issued); later ones are roots if self-issued, otherwise sub-CAs.
+local function cert_role(c, position)
+  if position == 1 then return c.self_issued and "self-signed leaf" or "leaf" end
+  return c.self_issued and "root" or "sub-CA"
+end
+
+local function key_desc(c)
+  if c.key_bits and (c.key_alg == "rsa" or c.key_alg == "rsa-pss" or c.key_alg == "dsa") then
+    return c.key_alg .. "-" .. c.key_bits
+  elseif c.curve then
+    return c.key_alg .. " " .. c.curve
+  end
+  return c.key_alg
+end
+
+-- Grades the chain and returns (certificate inventory list for the structured output, text lines)
 local function evaluate_chain(F, chain, leaf_only)
-  local certs = {}
+  local certs, inventory, lines = {}, {}, {}
   for _, der in ipairs(chain) do
     local ok, c = pcall(cnsa.parse_certificate, der)
     if ok then certs[#certs + 1] = c else F:info("certificate", "parse error", tostring(c), nil, "low") end
   end
   for i, c in ipairs(certs) do
-    local role = (i == 1) and "leaf" or (c.self_issued and "root" or ("intermediate[" .. (i - 1) .. "]"))
-    local is_root = (role == "root") or (i == 1 and c.self_issued)
-    local label = ("%s: %s"):format(role, c.subject_cn or "?")
-    local desc = c.key_alg
-    if c.key_bits and (c.key_alg == "rsa" or c.key_alg == "rsa-pss" or c.key_alg == "dsa") then
-      desc = desc .. "-" .. c.key_bits
-    elseif c.curve then
-      desc = desc .. " " .. c.curve
-    end
-    F:add(("cert-key (%s)"):format(role), desc, cnsa.classify_cert_key(c.key_alg, c.key_bits, c.curve, is_root),
-      ("%s; expires %s"):format(label, c.not_after))
+    local role = cert_role(c, i)
+    local is_root = c.self_issued
+    local label = ("%s: %s"):format(role, c.subject_cn or c.subject)
+    local key_rule = cnsa.classify_cert_key(c.key_alg, c.key_bits, c.curve, is_root)
+    F:add(("cert-key (%s)"):format(role), key_desc(c), key_rule, ("%s; expires %s"):format(label, c.not_after))
+    local sig_status = "n/a (self-signed)"
     if not c.self_issued then
-      F:add(("cert-signature (%s)"):format(role), c.sig_alg, cnsa.classify_cert_sig(c.sig_alg, c.sig_family, c.sig_hash),
-        ("%s; issued by %s"):format(label, c.issuer_cn or "?"))
+      local sig_rule = cnsa.classify_cert_sig(c.sig_alg, c.sig_family, c.sig_hash)
+      sig_status = sig_rule.status
+      F:add(("cert-signature (%s)"):format(role), c.sig_alg, sig_rule,
+        ("%s; issued by %s"):format(label, c.issuer_cn or c.issuer))
     end
+
+    local entry = stdnse.output_table()
+    entry.position = i
+    entry.role = role
+    entry.subject = c.subject
+    entry.issuer = c.issuer
+    entry.serial = c.serial
+    entry.not_before = c.not_before
+    entry.not_after = c.not_after
+    entry.key = key_desc(c)
+    entry.key_status = key_rule.status
+    entry.signature = c.sig_alg
+    entry.signature_status = sig_status
+    entry.ca = (c.is_ca == nil) and "not specified" or tostring(c.is_ca)
+    entry.san = c.san
+    entry.ski = c.ski
+    entry.aki = c.aki
+    entry.sha256 = c.sha256
+    entry.source = leaf_only and "nmap-openssl (leaf only)" or "handshake"
+    inventory[#inventory + 1] = entry
+    lines[#lines + 1] = ("  [%s] %s | issuer: %s | %s, %s | valid until %s"):format(
+      role, c.subject ~= "" and c.subject or "(empty DN)", c.issuer ~= "" and c.issuer or "(empty DN)",
+      key_desc(c), c.sig_alg, c.not_after)
   end
   if #certs > 0 and not certs[#certs].self_issued then
     F:info("cert-key (root)", leaf_only and "chain not retrievable (TLS 1.3 only)" or "root not sent by server",
-      ("Verify trust anchor '%s' uses RSA >= 3072 or P-384 [CSA s3]"):format(certs[#certs].issuer_cn or "?"), nil, "low")
+      ("Verify trust anchor '%s' uses RSA >= 3072 or P-384 [CSA s3]"):format(certs[#certs].issuer_cn or certs[#certs].issuer),
+      nil, "low")
   end
+  if #lines > 0 then table.insert(lines, 1, "certificates:") end
+  return inventory, lines
 end
 
 local function pem_to_der(pem)
@@ -491,8 +531,13 @@ action = function(host, port)
     end
   end
   if dhe_bits then F:add("key-exchange (TLS <=1.2 DHE)", "DH-" .. dhe_bits, cnsa.classify_dh_bits(dhe_bits)) end
-  evaluate_chain(F, chain, leaf_only)
+  local inventory, cert_lines = evaluate_chain(F, chain, leaf_only)
   for _, e in ipairs(errors) do F:info("probe-error", "probe", e, nil, "low") end
 
-  return F:output()
+  local extra = stdnse.output_table()
+  extra.ip = host.ip
+  extra.dns_name = (host.name and host.name ~= "") and host.name or nil -- Nmap's reverse DNS (PTR) result
+  extra.sni = sni
+  extra.certificates = inventory
+  return F:output(extra, cert_lines)
 end

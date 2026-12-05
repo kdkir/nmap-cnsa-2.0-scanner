@@ -10,7 +10,7 @@ advisory *Immediate Actions to Push Toward Post-Quantum* (PP-26-4956, December 2
 
 | Script | Checks |
 |---|---|
-| `nse/cnsa-tls.nse` | TLS versions; every cipher suite; TLS 1.3 key-exchange groups including **ML-KEM-1024** and **SecP384r1MLKEM1024**; TLS ≤ 1.2 ECDHE curves and DHE size; certificate chain key and signature algorithms (ML-DSA, EdDSA, DSA, RSA-PSS…). Works over STARTTLS for everything nmap's `sslcert` library supports: SMTP, LMTP, IMAP, POP3, FTP, NNTP, LDAP, XMPP, PostgreSQL, MySQL, MS-SQL and VNC. |
+| `nse/cnsa-tls.nse` | TLS versions; every cipher suite; TLS 1.3 key-exchange groups including **ML-KEM-1024** and **SecP384r1MLKEM1024**; TLS ≤ 1.2 ECDHE curves and DHE size; the certificate chain, with each certificate's role (leaf, self-signed leaf, sub-CA, root), subject, issuer, serial, validity, SANs, CA flag, key identifiers, SHA-256 fingerprint, and graded key and signature algorithms (ML-DSA, EdDSA, DSA, RSA-PSS…). Works over STARTTLS for everything nmap's `sslcert` library supports: SMTP, LMTP, IMAP, POP3, FTP, NNTP, LDAP, XMPP, PostgreSQL, MySQL, MS-SQL and VNC. |
 | `nse/cnsa-ssh.nse` | SSH key exchange (incl. ML-KEM hybrids), host key algorithms and sizes, ciphers, MACs |
 | `nse/cnsa-ike.nse` | IKEv2 groups (incl. deprecated groups 22–24), encryption, PRF, integrity, and **ML-KEM-1024** as an RFC 9370 additional key exchange |
 | `nse/cnsa.lua` | Shared library: the CNSA 2.0/1.0 policy tables, grading logic, X.509 parser and output formatting. Must stay in the same folder as the scripts. |
@@ -40,6 +40,10 @@ Notes:
 
 - `-sV` is recommended. It lets the scripts find TLS and SSH on non-standard ports and puts product
   and version into the inventory.
+- **DNS names:** nmap does reverse DNS (PTR) lookups by default, and the report shows each host's
+  DNS name next to its IP address. Don't use `-n`, which turns lookups off. If names are missing,
+  point nmap at your internal DNS server with `--dns-servers <ip>`, or try `--system-dns` to use the
+  operating system's resolver. Hosts without a PTR record show no name.
 - Add `-v` to see the reason for each grade in nmap's normal output. The XML output (`-oX` / `-oA`)
   always includes the reasons.
 - On Windows, the `-sS` scan type needs Npcap and administrator rights; `-sT` works without them.
@@ -63,7 +67,10 @@ Sample output:
 |   [CNSA2] cipher-suite: TLS_AES_256_GCM_SHA384
 |   [CNSA2] key-exchange (TLS 1.3): MLKEM1024
 |   [CNSA2] key-exchange (TLS 1.3): SecP384r1MLKEM1024
-|_  [CNSA2] protocol-version: TLSv1.3
+|   [CNSA2] protocol-version: TLSv1.3
+|   certificates:
+|     [leaf] C=US, O=Example, CN=www.example.test | issuer: C=US, O=Example, CN=Example Issuing CA | ec P-384, ecdsa-with-SHA384 | valid until 2027-06-30
+|_    [sub-CA] C=US, O=Example, CN=Example Issuing CA | issuer: C=US, O=Example, CN=Example Root CA | rsa-3072, sha384WithRSAEncryption | valid until 2031-01-01
 ```
 
 ### Optional report (Python 3, standard library only)
@@ -73,17 +80,25 @@ python cnsa_report.py cnsa.xml -o report/
 python cnsa_report.py cnsa.xml rescan.xml -o report/   # later files override earlier ones per endpoint
 ```
 
-This writes three files:
+This writes four files:
 
-- `report.html`: summary tiles, a count of service endpoints by severity (High / Medium / Low /
-  CNSA 2.0-compliant, broken down by protocol), the endpoint inventory, and the findings list. Both
-  tables can be sorted by clicking a column header (click again to reverse). IP addresses sort
-  numerically; status and severity sort worst-first. A filter row under the headers has dropdowns
-  for Protocol, Service, Category, Status, Severity and Overall, and text boxes for the other
-  columns. The findings table also has a search box across all columns, and both tables have a
-  Clear filters button and a "Showing N of M" count. The file is self-contained, with no external
-  scripts, so it works offline.
+- `report.html`: a self-contained page (no external scripts, so it works offline) with:
+  - summary tiles, and a count of service endpoints by severity (High / Medium / Low /
+    CNSA 2.0-compliant, broken down by protocol)
+  - the endpoint inventory, with IP address and DNS name
+  - a certificate inventory: counts by role, a "Certificates by issuer" table (roots, sub-CAs,
+    leaves and self-signed leaves per issuer), and a list of all certificates
+  - the findings list
+
+  Every table can be sorted by clicking a column header (click again to reverse). IP addresses
+  sort numerically; status and severity sort worst-first. A filter row under the headers has
+  dropdowns for categorical columns (for example Protocol, Status, Severity, Role, Issuer) and text
+  boxes for the others. The findings table also has a search box across all columns, and each
+  table has a Clear filters button and a "Showing N of M" count.
 - `findings.csv`: one row per algorithm or setting, sorted worst-first.
+- `certificates.csv`: one row per unique certificate (by SHA-256), with role, subject, issuer,
+  serial, validity, key and signature grades, SANs, key identifiers, and every endpoint that
+  presented it.
 - `inventory.csv`: one row per endpoint with product, version and severity rating. It also has
   empty `owner`, `mission_critical`, `long_term_data`, `internet_facing` and `mitigation_plan`
   columns for the team to fill in, matching the inventory the advisory asks for in step 1.
@@ -144,7 +159,7 @@ or `[RFC9151]`. Edit the tables in `nse/cnsa.lua` if your program uses different
 | 1. Inventory | Every protocol and algorithm offered, per endpoint, with product and version (`-sV`). |
 | 2. TLS 1.3 with approved profiles | TLS 1.3 presence; deprecated versions; non-CNSA suites; missing ML-KEM-1024; hybrids per RFC 10024; weak curves and DH. |
 | 3. PQC roots of trust | Root key (RSA-3072 / P-384) when the server sends it; otherwise an action item to verify the trust anchor. |
-| 4. Certificates and PKI | Key and signature algorithm of every certificate in the chain. |
+| 4. Certificates and PKI | Key and signature algorithm of every certificate in the chain, plus a certificate inventory by issuer and role (`certificates.csv`). |
 | 5. Updates enabling PQC | "No ML-KEM-1024 key exchange" findings for TLS, SSH and IKE. |
 | 6. Triage | `findings.csv` and `inventory.csv` feed the mitigation plan. |
 
@@ -154,13 +169,12 @@ or `[RFC9151]`. Edit the tables in `nse/cnsa.lua` if your program uses different
   credentials, data at rest, and cryptography inside applications need other inventory methods.
   Live traffic detection (advisory step 6) needs passive monitoring, for example Zeek.
 - **Certificate chains:** only the leaf is available for TLS 1.3-only servers, and roots are only
-  graded when the server sends them.
+  inventoried and graded when the server sends them (most don't).
 - **SSH host key sizes** are fetched with nmap's SSH library, which uses classic DH key exchange.
   Hardened servers may refuse it; those keys are then graded by algorithm name only.
 - **SSH and IKE PQC names are still settling.** SSH ML-KEM/ML-DSA algorithm names are matched by
   substring, and IKE ML-KEM uses transform IDs 35–37. Check them against vendor documentation.
 - **IKEv1-only responders** are reported, but their transforms are not enumerated.
-- **Not yet validated against live servers:** the IKEv2 script and STARTTLS (see
-  [Testing and validation](#testing-and-validation)). Check them against a known VPN gateway or mail
-  server before relying on their results.
+- **Not yet validated against live servers:** the IKEv2 script and STARTTLS. Check them against a
+  known VPN gateway or mail server before relying on their results.
 - **Not probed:** DTLS, QUIC and RDP's TLS.

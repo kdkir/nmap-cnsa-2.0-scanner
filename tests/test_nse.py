@@ -69,6 +69,24 @@ def make_pki(d):
     sh(OPENSSL, "x509", "-req", "-in", "pss.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
        "-sha384", "-sigopt", "rsa_padding_mode:pss", "-out", "pss.crt", "-days", "30", cwd=d)
     sh(OPENSSL, "genpkey", "-genparam", "-algorithm", "DH", "-pkeyopt", "group:ffdhe2048", "-out", "dh.pem", cwd=d)
+    with open(os.path.join(d, "ca_ext.cnf"), "w") as f:
+        f.write("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+    with open(os.path.join(d, "leaf_ext.cnf"), "w") as f:
+        f.write("basicConstraints=CA:FALSE\nsubjectAltName=DNS:chain.test,DNS:www.chain.test,IP:127.0.0.1\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+    sh(OPENSSL, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-keyout", "subca.key",
+       "-out", "subca.csr", "-subj", "/C=US/O=Test Org/CN=Test Issuing CA", "-nodes", cwd=d)
+    sh(OPENSSL, "x509", "-req", "-in", "subca.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+       "-sha384", "-extfile", "ca_ext.cnf", "-out", "subca.crt", "-days", "30", cwd=d)
+    sh(OPENSSL, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-keyout", "chainleaf.key",
+       "-out", "chainleaf.csr", "-subj", "/C=US/O=Test Org/CN=chain.test", "-nodes", cwd=d)
+    sh(OPENSSL, "x509", "-req", "-in", "chainleaf.csr", "-CA", "subca.crt", "-CAkey", "subca.key",
+       "-CAcreateserial", "-sha384", "-extfile", "leaf_ext.cnf", "-out", "chainleaf.crt", "-days", "30", cwd=d)
+    with open(os.path.join(d, "fullchain.pem"), "w") as f:
+        for n in ("chainleaf.crt", "subca.crt", "ca.crt"):
+            with open(os.path.join(d, n)) as src:
+                f.write(src.read())
     with open(os.path.join(d, "chain.pem"), "w") as f:
         for n in ("p384.crt", "ca.crt"):
             with open(os.path.join(d, n)) as src:
@@ -112,6 +130,15 @@ def pqc_ctx(d):
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_groups("MLKEM1024:SecP384r1MLKEM1024:secp384r1")
     ctx.load_cert_chain(os.path.join(d, "chain.pem"), os.path.join(d, "p384.key"))
+    return ctx
+
+
+def fullchain_ctx(d):
+    """TLS 1.2 server sending leaf -> sub-CA -> root (cleartext Certificate message)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("ECDHE-ECDSA-AES256-GCM-SHA384")
+    ctx.load_cert_chain(os.path.join(d, "fullchain.pem"), os.path.join(d, "chainleaf.key"))
     return ctx
 
 
@@ -230,7 +257,9 @@ class TestTLS(unittest.TestCase):
         make_pki(cls.d)
         cls.pqc = tls_server(pqc_ctx(cls.d))
         cls.legacy = tls_server(legacy_ctx(cls.d))
-        cls.xml = run_nmap("-sT", "-Pn", "-sV", "--version-light", "-p", f"{cls.pqc.port},{cls.legacy.port}",
+        cls.chain = tls_server(fullchain_ctx(cls.d))
+        cls.xml = run_nmap("-sT", "-Pn", "-sV", "--version-light", "-p",
+                           f"{cls.pqc.port},{cls.legacy.port},{cls.chain.port}",
                            "--script", os.path.join(NSE, "cnsa-tls.nse"), "127.0.0.1")
         cls.eps = findings_by_port(cls.xml)
 
@@ -238,6 +267,7 @@ class TestTLS(unittest.TestCase):
     def tearDownClass(cls):
         cls.pqc.close()
         cls.legacy.close()
+        cls.chain.close()
 
     def test_pqc_server(self):
         ep = self.eps[self.pqc.port]
@@ -258,6 +288,31 @@ class TestTLS(unittest.TestCase):
         self.assertEqual(items(ep, "CNSA1"), {"TLSv1.2", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "secp384r1"})
         self.assertEqual(ep["summary"]["overall"], "NON-COMPLIANT")
 
+    def test_certificate_chain_capture(self):
+        certs = self.eps[self.chain.port]["certificates"]
+        self.assertEqual([c["role"] for c in certs], ["leaf", "sub-CA", "root"])
+        leaf, subca, root = certs
+        self.assertEqual(leaf["subject"], "C=US, O=Test Org, CN=chain.test")
+        self.assertEqual(leaf["issuer"], "C=US, O=Test Org, CN=Test Issuing CA")
+        self.assertEqual(leaf["san"], "DNS:chain.test, DNS:www.chain.test, IP:127.0.0.1")
+        self.assertEqual((leaf["ca"], subca["ca"]), ("false", "true"))
+        self.assertEqual(leaf["aki"], subca["ski"])               # key identifiers link the chain
+        self.assertEqual(subca["issuer"], root["subject"])
+        self.assertEqual(root["subject"], "CN=Test Root RSA3072")
+        self.assertEqual((root["key"], root["key_status"], root["signature_status"]),
+                         ("rsa-3072", "CNSA1", "n/a (self-signed)"))
+        self.assertRegex(leaf["sha256"], r"^[0-9A-F]{64}$")
+        self.assertRegex(leaf["serial"], r"^[0-9A-F]+$")
+        self.assertRegex(leaf["not_before"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(leaf["source"], "handshake")
+
+    def test_certificate_roles_other_servers(self):
+        legacy = self.eps[self.legacy.port]["certificates"]
+        self.assertEqual([(c["role"], c["subject"]) for c in legacy], [("self-signed leaf", "CN=legacy.test")])
+        pqc = self.eps[self.pqc.port]["certificates"]   # TLS 1.3-only: leaf via Nmap's OpenSSL
+        self.assertEqual([(c["role"], c["issuer"], c["source"]) for c in pqc],
+                         [("leaf", "CN=Test Root RSA3072", "nmap-openssl (leaf only)")])
+
     def test_report(self):
         out = tempfile.mkdtemp()
         cnsa_report.main([self.xml, "-o", out])
@@ -266,15 +321,25 @@ class TestTLS(unittest.TestCase):
         self.assertIn("MLKEM1024", page)
         self.assertIn("Service endpoints by severity", page)
         # sortable/filterable tables: both tables opt in, categorical columns get dropdown filters
-        self.assertEqual(page.count('class="dt"'), 2)
+        self.assertEqual(page.count('class="dt"'), 4)  # inventory, certs by issuer, all certs, findings
+        self.assertIn("Certificate inventory", page)
         self.assertIn('data-filter="select" data-first="desc">Severity', page)
         self.assertIn("function initTable", page)
-        _, counts = cnsa_report.severity_counts(list(self.eps.values()))
+        eps = [self.eps[p] for p in (self.pqc.port, self.legacy.port)]
+        _, counts = cnsa_report.severity_counts(eps)
         # PQC server: worst open item is medium (AES-128/ChaCha suites); legacy server: high (TLS 1.0/1.1)
         self.assertEqual({r: sum(c.values()) for r, c in counts.items()},
                          {"high": 1, "medium": 1, "low": 0, "compliant": 0, "unrated": 0})
         with open(os.path.join(out, "inventory.csv"), encoding="utf-8") as f:
-            self.assertEqual(len(f.read().strip().splitlines()), 3)
+            self.assertEqual(len(f.read().strip().splitlines()), 4)
+        # Certificate inventory: 5 unique certs (pqc leaf, legacy self-signed, chain leaf, sub-CA, root)
+        certs = cnsa_report.certificate_inventory(list(self.eps.values()))
+        self.assertEqual(sorted(c["role"] for c in certs), ["leaf", "leaf", "root", "self-signed leaf", "sub-CA"])
+        by_issuer = {iss: roles for iss, roles, _ in cnsa_report.certificates_by_issuer(certs)}
+        self.assertEqual(by_issuer["CN=Test Root RSA3072"], {"root": 1, "sub-CA": 1, "leaf": 1, "self-signed leaf": 0})
+        self.assertEqual(by_issuer["C=US, O=Test Org, CN=Test Issuing CA"]["leaf"], 1)
+        with open(os.path.join(out, "certificates.csv"), encoding="utf-8") as f:
+            self.assertEqual(len(f.read().strip().splitlines()), 6)
 
 
 @unittest.skipUnless(NMAP, "needs nmap")
@@ -354,6 +419,29 @@ class TestCertificateParser(unittest.TestCase):
         self.assertEqual(r["pss.crt"]["sig_alg"], "RSASSA-PSS-SHA384")
         self.assertEqual((r["mldsa.crt"]["key_alg"], r["mldsa.crt"]["key_status"], r["mldsa.crt"]["sig_status"]),
                          ("ML-DSA-87", "CNSA2", "CNSA2"))
+
+
+class TestReportParsing(unittest.TestCase):
+    def test_reverse_dns_name(self):
+        xml = """<?xml version="1.0"?><nmaprun>
+<host><address addr="192.0.2.10" addrtype="ipv4"/><hostnames><hostname name="srv.example.test" type="PTR"/></hostnames>
+<ports><port protocol="tcp" portid="443"><state state="open"/><service name="https"/>
+<script id="cnsa-tls" output=""><table key="summary"><elem key="overall">NON-COMPLIANT</elem></table>
+<table key="findings"></table></script></port></ports></host>
+<host><address addr="192.0.2.11" addrtype="ipv4"/><hostnames><hostname name="named.example.test" type="user"/></hostnames>
+<ports><port protocol="tcp" portid="443"><state state="open"/><service name="https"/>
+<script id="cnsa-tls" output=""><table key="summary"><elem key="overall">NON-COMPLIANT</elem></table>
+<table key="findings"></table></script></port></ports></host>
+<host><address addr="192.0.2.12" addrtype="ipv4"/><hostnames/>
+<ports><port protocol="tcp" portid="443"><state state="open"/><service name="https"/>
+<script id="cnsa-tls" output=""><table key="summary"><elem key="overall">NON-COMPLIANT</elem></table>
+<table key="findings"></table></script></port></ports></host></nmaprun>"""
+        path = os.path.join(tempfile.mkdtemp(), "dns.xml")
+        with open(path, "w") as f:
+            f.write(xml)
+        names = {ep["host"]: ep["dns_name"] for ep in cnsa_report.parse_nmap_xml(path)}
+        self.assertEqual(names, {"192.0.2.10": "srv.example.test", "192.0.2.11": "named.example.test",
+                                 "192.0.2.12": ""})
 
 
 if __name__ == "__main__":

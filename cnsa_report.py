@@ -6,8 +6,9 @@
     nmap ... --script ./nse/ -oX scan.xml
     python cnsa_report.py scan.xml [more.xml ...] [-o report_dir]
 
-Writes report.html, findings.csv and inventory.csv. All probing and grading happens in the NSE
-scripts; this only reformats their structured XML output.
+Writes report.html, findings.csv, inventory.csv and certificates.csv. All probing and grading
+happens in the NSE scripts; this only reformats their structured XML output. DNS names come from
+Nmap's reverse DNS (PTR) lookups, or the target name you scanned.
 """
 
 import argparse
@@ -22,12 +23,15 @@ from datetime import datetime, timezone
 SCRIPT_IDS = {"cnsa-tls": "TLS", "cnsa-ssh": "SSH", "cnsa-ike": "IKE"}
 STATUS_RANK = {"CNSA2": 0, "INFO": 0, "CNSA1": 1, "UNKNOWN": 2, "NONCOMPLIANT": 3}
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
-FINDING_FIELDS = ["host", "hostname", "port", "transport", "protocol", "category", "item",
+FINDING_FIELDS = ["host", "dns_name", "port", "transport", "protocol", "category", "item",
                   "status", "severity", "note"]
-INVENTORY_FIELDS = ["host", "hostname", "port", "transport", "protocol", "service", "product", "version",
+INVENTORY_FIELDS = ["host", "dns_name", "port", "transport", "protocol", "service", "product", "version",
                     "rating", "overall", "pqc_kex", "max_severity", "noncompliant", "cnsa1", "cnsa2",
                     # For the team to fill in (CSA step 1: owners, long-term data, mission criticality)
                     "owner", "mission_critical", "long_term_data", "internet_facing", "mitigation_plan"]
+CERT_FIELDS = ["role", "subject", "issuer", "serial", "not_before", "not_after", "key", "key_status",
+               "signature", "signature_status", "ca", "san", "ski", "aki", "sha256", "endpoints"]
+ROLE_ORDER = {"root": 0, "sub-CA": 1, "leaf": 2, "self-signed leaf": 3}
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +55,9 @@ def _endpoint(base, protocol, port, transport, data, svc=None):
             findings.append({**base, "port": port, "transport": transport, "protocol": protocol,
                              **{k: f.get(k, "") for k in ("category", "item", "status", "severity", "note")}})
     summary = data.get("summary", {}) if isinstance(data.get("summary"), dict) else {}
-    return {**base, "port": port, "transport": transport, "protocol": protocol,
+    certs = [c for c in data.get("certificates", []) if isinstance(c, dict)] \
+        if isinstance(data.get("certificates"), list) else []
+    return {**base, "port": port, "transport": transport, "protocol": protocol, "certificates": certs,
             "service": svc.get("name", "") if svc is not None else "",
             "product": svc.get("product", "") if svc is not None else "",
             "version": svc.get("version", "") if svc is not None else "",
@@ -62,8 +68,11 @@ def parse_nmap_xml(path):
     endpoints = []
     for host in ET.parse(path).getroot().findall("host"):
         ip = next((a.get("addr") for a in host.findall("address") if a.get("addrtype") in ("ipv4", "ipv6")), "")
-        hn = host.find("hostnames/hostname[@type='user']")
-        base = {"host": ip, "hostname": hn.get("name") if hn is not None else ""}
+        # Nmap resolves PTR records by default (unless -n); fall back to the name the user scanned
+        ptr = host.find("hostnames/hostname[@type='PTR']")
+        user = host.find("hostnames/hostname[@type='user']")
+        dns = (ptr.get("name") if ptr is not None else "") or (user.get("name") if user is not None else "")
+        base = {"host": ip, "dns_name": dns}
         for port in host.findall("ports/port"):
             for s in port.findall("script"):
                 if s.get("id") in SCRIPT_IDS:
@@ -105,6 +114,50 @@ def severity_counts(endpoints):
 
 
 # ---------------------------------------------------------------------------
+# Certificate inventory
+# ---------------------------------------------------------------------------
+def endpoint_label(ep):
+    return f"{ep['host']}:{ep['port']}" + (f" ({ep['dns_name']})" if ep.get("dns_name") else "")
+
+
+def certificate_inventory(endpoints):
+    """Unique certificates observed across all endpoints (keyed by SHA-256 fingerprint, or by
+    issuer + serial when no fingerprint is available), with the endpoints that presented them."""
+    certs = {}
+    for ep in endpoints:
+        for c in ep.get("certificates", []):
+            key = c.get("sha256") or f"{c.get('issuer', '')}|{c.get('serial', '')}|{c.get('subject', '')}"
+            entry = certs.setdefault(key, {**{f: c.get(f, "") for f in CERT_FIELDS}, "roles": set(), "eps": []})
+            for dn in ("subject", "issuer"):  # some appliances issue certificates with an empty name
+                entry[dn] = entry[dn] or "(empty DN)"
+            entry["roles"].add(c.get("role", ""))
+            label = endpoint_label(ep)
+            if label not in entry["eps"]:
+                entry["eps"].append(label)
+    out = []
+    for entry in certs.values():
+        entry["role"] = " / ".join(sorted(entry.pop("roles"), key=lambda r: ROLE_ORDER.get(r, 9)))
+        entry["endpoints"] = "; ".join(entry.pop("eps"))
+        out.append(entry)
+    out.sort(key=lambda c: (c["issuer"].lower(), ROLE_ORDER.get(c["role"].split(" / ")[0], 9), c["subject"].lower()))
+    return out
+
+
+def certificates_by_issuer(certs):
+    """-> list of (issuer, {role: count}, endpoint count), most certificates first."""
+    groups = {}
+    for c in certs:
+        g = groups.setdefault(c["issuer"], {"roles": {r: 0 for r in ROLE_ORDER}, "eps": set()})
+        for r in c["role"].split(" / "):
+            if r in g["roles"]:
+                g["roles"][r] += 1
+        g["eps"].update(x for x in c["endpoints"].split("; ") if x)
+    rows = [(issuer, g["roles"], len(g["eps"])) for issuer, g in groups.items()]
+    rows.sort(key=lambda r: (-sum(r[1].values()), r[0].lower()))
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 def _sort_key(f):
@@ -123,6 +176,10 @@ def write_csv(out_dir, endpoints):
         w.writeheader()
         for ep in endpoints:
             w.writerow({**ep, **ep["summary"], "rating": rating(ep)})
+    with open(os.path.join(out_dir, "certificates.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, CERT_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(certificate_inventory(endpoints))
 
 
 CSS = """
@@ -157,6 +214,9 @@ table.dt th.frow{background:#f7f8fa;padding:4px 6px;font-weight:400}
 table.dt th.frow input,table.dt th.frow select{width:100%;box-sizing:border-box;font-size:12px;padding:3px 6px;
 border:1px solid #c9ced8;border-radius:4px;background:#fff}
 .note{color:#5b6475}
+.dns{display:block;color:#5b6475;font-size:12px}
+td.wrap{word-break:break-word;max-width:320px}
+code.fp{font-size:11px;color:#5b6475}
 .sev .tile{border-left:5px solid #c9ced8}.sev .t-high{border-left-color:#9b1c1c}
 .sev .t-medium{border-left-color:#d97706}.sev .t-low{border-left-color:#8a94a6}.sev .t-compliant{border-left-color:#17602c}
 table.sevtab{width:auto;min-width:480px}table.sevtab td.n,table.sevtab th.n{text-align:right}
@@ -239,7 +299,7 @@ def render_html(endpoints, sources):
         prod = " ".join(p for p in (ep["product"], ep["version"]) if p)
         sev = s.get("max_severity", "")
         rows_ep.append(
-            f"<tr><td data-sort='{e(_host_key(ep['host']))}'>{e(ep['hostname'] or ep['host'])}</td>"
+            f"<tr><td data-sort='{e(_host_key(ep['host']))}'>{e(ep['host'])}</td><td>{e(ep['dns_name'])}</td>"
             f"<td data-sort='{ep['port']}'>{ep['port']}/{e(ep['transport'])}</td>"
             f"<td>{e(ep['protocol'])}</td><td>{e(ep['service'])}</td><td>{e(prod)}</td>"
             f"<td data-sort='{OVERALL_ORDER.get(s.get('overall', ''), 2)}'>"
@@ -247,7 +307,8 @@ def render_html(endpoints, sources):
             f"<td class='{e(sev)}' data-sort='{SEVERITY_RANK.get(sev, 0)}'>{e(sev)}</td>"
             f"<td>{e(str(s.get('noncompliant', '')))}</td></tr>")
     rows_f = [
-        f"<tr><td data-sort='{e(_host_key(f['host']))}:{int(f['port']):05d}'>{e(f['hostname'] or f['host'])}:{f['port']}</td>"
+        f"<tr><td data-sort='{e(_host_key(f['host']))}:{int(f['port']):05d}'>{e(f['host'])}:{f['port']}"
+        f"<span class='dns'>{e(f['dns_name'])}</span></td>"
         f"<td>{e(f['protocol'])}</td><td>{e(f['category'])}</td><td><code>{e(f['item'])}</code></td>"
         f"<td data-sort='{STATUS_ORDER.get(f['status'], 3)}'>{_badge(f['status'])}</td>"
         f"<td class='{e(f['severity'])}' data-sort='{SEVERITY_RANK.get(f['severity'], 0)}'>{e(f['severity'])}</td>"
@@ -269,6 +330,47 @@ def render_html(endpoints, sources):
     sev_table = (f"<table class='sevtab'><thead><tr><th>Endpoint rating</th>{head}<th class='n'>Total</th></tr>"
                  f"</thead><tbody>{body}<tr class='total'><td>Total</td>{totals}<td class='n'>{len(endpoints)}</td>"
                  f"</tr></tbody></table>")
+    certs = certificate_inventory(endpoints)
+    role_counts = {r: sum(1 for c in certs if r in c["role"].split(" / ")) for r in ROLE_ORDER}
+    by_issuer = certificates_by_issuer(certs)
+    cert_tiles = "".join(f'<div class="tile"><div class="v">{v}</div><div class="l">{e(l)}</div></div>' for v, l in (
+        (len(certs), "unique certificates"), (len(by_issuer), "issuers"), (role_counts["leaf"], "leaf"),
+        (role_counts["self-signed leaf"], "self-signed leaf"), (role_counts["sub-CA"], "sub-CA"),
+        (role_counts["root"], "root (sent by servers)")))
+    rows_iss = "".join(
+        f"<tr><td class='wrap'>{e(iss)}</td>" + "".join(f"<td class='n'>{roles[r]}</td>" for r in ROLE_ORDER)
+        + f"<td class='n'>{sum(roles.values())}</td><td class='n'>{neps}</td></tr>" for iss, roles, neps in by_issuer)
+    rows_cert = "".join(
+        f"<tr><td data-sort='{ROLE_ORDER.get(c['role'].split(' / ')[0], 9)}'>{e(c['role'])}</td>"
+        f"<td class='wrap'>{e(c['subject'])}</td><td class='wrap'>{e(c['issuer'])}</td>"
+        f"<td>{e(c['key'])}</td><td data-sort='{STATUS_ORDER.get(c['key_status'], 3)}'>{_badge(c['key_status'] or 'UNKNOWN')}</td>"
+        f"<td>{e(c['signature'])}</td><td data-sort='{STATUS_ORDER.get(c['signature_status'], 0)}'>"
+        f"{_badge(c['signature_status']) if c['signature_status'] in STATUS_ORDER else e(c['signature_status'])}</td>"
+        f"<td>{e(c['not_after'])}</td><td class='wrap'>{e(c['san'])}</td><td class='wrap'>{e(c['endpoints'])}</td>"
+        f"<td><code class='fp' title='{e(c['sha256'])}'>{e(c['sha256'][:16])}</code></td></tr>"
+        for c in certs)
+    cert_section = f"""<h2>Certificate inventory</h2>
+<div class="tiles">{cert_tiles}</div>
+<p class="note" style="font-size:13px">Unique certificates seen in server handshakes. The first certificate a server sends is a
+<b>leaf</b> (or <b>self-signed leaf</b>); later ones are <b>sub-CAs</b>, or <b>roots</b> when self-issued. Servers rarely send
+their root and TLS 1.3-only servers expose only the leaf, so roots and sub-CAs listed here are those actually observed.</p>
+<h3 style="font-size:14px;margin:18px 0 8px">Certificates by issuer</h3>
+<div class="toolbar"><button onclick="document.getElementById('it').resetFilters()">Clear filters</button>
+<span id="ic"></span></div>
+<table id="it" class="dt" data-counter="ic"><thead><tr><th>Issuer</th>
+<th class="n" data-filter="none" data-first="desc">Root</th><th class="n" data-filter="none" data-first="desc">Sub-CA</th>
+<th class="n" data-filter="none" data-first="desc">Leaf</th><th class="n" data-filter="none" data-first="desc">Self-signed leaf</th>
+<th class="n" data-filter="none" data-first="desc">Total</th><th class="n" data-filter="none" data-first="desc">Endpoints</th>
+</tr></thead><tbody>{rows_iss}</tbody></table>
+<h3 style="font-size:14px;margin:18px 0 8px">All certificates</h3>
+<div class="toolbar"><button onclick="document.getElementById('ct').resetFilters()">Clear filters</button>
+<span id="cc"></span><span>&middot; click a column header to sort</span></div>
+<table id="ct" class="dt" data-counter="cc"><thead><tr><th data-filter="select">Role</th><th>Subject</th>
+<th data-filter="select">Issuer</th><th data-filter="select">Key</th><th data-filter="select" data-first="desc">Key grade</th>
+<th data-filter="select">Signature</th><th data-filter="select" data-first="desc">Signature grade</th><th>Valid until</th>
+<th>Subject alt names</th><th>Endpoints</th><th>SHA-256</th></tr></thead><tbody>{rows_cert}</tbody></table>"""
+    if not certs:
+        cert_section = ""
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>CNSA 2.0 Cryptographic Compliance Scan</title>
@@ -286,11 +388,12 @@ items that are not CNSA 2.0 (CNSA 1.0 interim items count as Low); Compliant mea
 <h2>Endpoint inventory</h2>
 <div class="toolbar"><button onclick="document.getElementById('et').resetFilters()">Clear filters</button>
 <span id="ec"></span><span>&middot; click a column header to sort</span></div>
-<table id="et" class="dt" data-counter="ec"><thead><tr><th>Host</th><th>Port</th>
+<table id="et" class="dt" data-counter="ec"><thead><tr><th>IP address</th><th>DNS name</th><th>Port</th>
 <th data-filter="select">Protocol</th><th data-filter="select">Service</th><th>Product</th>
 <th data-filter="select" data-first="desc">Overall</th><th data-filter="select">PQC KEX</th>
 <th data-filter="select" data-first="desc">Max severity</th><th data-first="desc">Non-compliant items</th>
 </tr></thead><tbody>{''.join(rows_ep)}</tbody></table>
+{cert_section}
 <h2>Findings</h2>
 <div class="toolbar"><input id="q" type="search" placeholder="Search all columns (host, algorithm, note...)">
 <button onclick="document.getElementById('ft').resetFilters()">Clear filters</button>
@@ -323,7 +426,7 @@ def main(argv=None):
         fh.write(render_html(endpoints, args.xml))
     _, counts = severity_counts(endpoints)
     print(f"{len(endpoints)} endpoints, {sum(len(ep['findings']) for ep in endpoints)} findings -> "
-          f"{os.path.abspath(args.out_dir)} (report.html, findings.csv, inventory.csv)")
+          f"{os.path.abspath(args.out_dir)} (report.html, findings.csv, inventory.csv, certificates.csv)")
     print("endpoints by severity: " + ", ".join(f"{label} {sum(counts[r].values())}" for r, label in RATINGS)
           + (f", Unrated {sum(counts['unrated'].values())}" if sum(counts["unrated"].values()) else ""))
     return 0
